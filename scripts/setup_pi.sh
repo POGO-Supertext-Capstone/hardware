@@ -4,6 +4,11 @@
 # manual use:      sudo bash scripts/setup_pi.sh
 # first-boot use:  scripts/first_boot.sh runs this with POGO_APP_USER and POGO_AP_PASSWORD set
 #
+# installs the latest Supertext server release from GitHubm so the Pi does not need Go
+# POGO_RELEASE_TAG picks a specific release, and
+# sudo bash scripts/setup_pi.sh ~/supertext_server installs
+# a server built on a laptop instead
+#
 # safe to re-run, if the hotspot profile already exists and no password is
 # supplied, the existing hotspot password is kept
 set -Eeuo pipefail
@@ -14,9 +19,6 @@ WIFI_IF="${POGO_WIFI_IF:-wlan0}"
 AP_ADDRESS="10.42.0.1/22"
 APP_PORT=8081
 BINARY_NAME="supertext_server"
-GO_VERSION="${POGO_GO_VERSION:-1.27.4}"
-APP_REPO_URL="${POGO_APP_REPO_URL:-https://github.com/POGO-Supertext-Capstone/Supertext.git}"
-APP_BRANCH="${POGO_APP_BRANCH:-main}"
 DNSMASQ_SOURCE="config/dnsmasq/captive.conf"
 SERVICE_TEMPLATE="systemd/supertext.service.in"
 
@@ -26,8 +28,8 @@ die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 [[ "$EUID" -eq 0 ]] || die "Run as root, normally with: sudo bash scripts/setup_pi.sh"
 
-# a normal user owns the checkout and runs the Go process. first_boot.sh passes
-# POGO_APP_USER because cloud-init runs as root
+# a normal user owns the application folder and runs the server
+# first_boot.sh passes POGO_APP_USER because cloud-init runs as root
 APP_USER="${POGO_APP_USER:-${SUDO_USER:-}}"
 [[ -n "$APP_USER" && "$APP_USER" != root ]] || \
     die "Could not identify the normal project user. Use sudo from that user's account, or set POGO_APP_USER."
@@ -37,6 +39,9 @@ APP_GROUP="$(id -gn "$APP_USER")"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 HW_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/release.sh"
+LOCAL_BINARY="${1:-}"
+[[ -z "$LOCAL_BINARY" ]] || check_server_file "$LOCAL_BINARY"
 APP_DIR="${POGO_APP_DIR:-$APP_HOME/Supertext}"
 [[ -f "$HW_DIR/$DNSMASQ_SOURCE" ]] || die "Missing $DNSMASQ_SOURCE in the hardware repo ($HW_DIR)."
 [[ -f "$HW_DIR/$SERVICE_TEMPLATE" ]] || die "Missing $SERVICE_TEMPLATE in the hardware repo ($HW_DIR)."
@@ -47,6 +52,8 @@ DATA_DIR="$(sed -n 's/^Environment=SUPERTEXT_DATA_DIR=//p' "$HW_DIR/$SERVICE_TEM
 . /etc/os-release
 [[ "${ID:-}" == debian && "${VERSION_ID:-}" == 13 ]] || \
     die "This script targets Debian 13 (found ${PRETTY_NAME:-unknown})."
+ARCH="$(dpkg --print-architecture)"
+[[ "$ARCH" == arm64 ]] || die "Supertext needs the 64-bit Raspberry Pi OS (this one is $ARCH)."
 
 validate_password() {
     local p="$1"
@@ -85,7 +92,6 @@ apt-get install -y \
     curl \
     dnsmasq \
     git \
-    golang-go \
     iptables \
     iptables-persistent \
     iw \
@@ -101,41 +107,17 @@ PHY_INFO="$(iw "phy$WIPHY" info)"
 grep -Eq '^[[:space:]]*\*[[:space:]]+AP([[:space:]]|$)' <<<"$PHY_INFO" || \
     die "The Wi-Fi adapter behind $WIFI_IF does not report AP mode support."
 
-as_app() { runuser -u "$APP_USER" -- env HOME="$APP_HOME" GOTOOLCHAIN="go$GO_VERSION" "$@"; }
-
-# replace with fresh clone instead of dying if not fresh checkout
-log "Getting the Supertext application source"
-if [[ -e "$APP_DIR" && ! -d "$APP_DIR/.git" ]]; then
-    APP_BACKUP="$APP_DIR.backup-$(date +%Y%m%d-%H%M%S)"
-    warn "$APP_DIR is not a Git checkout. Moving it to $APP_BACKUP and cloning a fresh copy."
-    mv -- "$APP_DIR" "$APP_BACKUP"
-fi
-if [[ -d "$APP_DIR/.git" ]]; then
-    log "Using the existing application checkout at $APP_DIR (deploy.sh updates it)"
-else
-    as_app git clone --branch "$APP_BRANCH" --single-branch "$APP_REPO_URL" "$APP_DIR"
-fi
-[[ -f "$APP_DIR/go.mod" ]] || die "go.mod not found in $APP_DIR."
-[[ -f "$APP_DIR/go.sum" ]] || die "go.sum not found in $APP_DIR. Run 'go mod tidy' in the Supertext repo and commit go.sum."
-[[ -f "$APP_DIR/cmd/main.go" ]] || die "Expected Go entry point cmd/main.go was not found in $APP_DIR."
-
-EXCLUDE_FILE="$APP_DIR/.git/info/exclude"
-if [[ -d "$APP_DIR/.git/info" ]] && ! grep -qxF '/build/' "$EXCLUDE_FILE" 2>/dev/null; then
-    printf '/build/\n' >> "$EXCLUDE_FILE"
-    chown "$APP_USER:$APP_GROUP" "$EXCLUDE_FILE"
-fi
-
-log "Building $BINARY_NAME as $APP_USER with Go $GO_VERSION (the first build may download Go 1.27.4 and modules)"
-install -d -o "$APP_USER" -g "$APP_GROUP" "$APP_DIR/build"
-cd "$APP_DIR"
-as_app go mod download
-PACKAGE_NAME="$(as_app go list -f '{{.Name}}' ./cmd)"
-[[ "$PACKAGE_NAME" == main ]] || die "./cmd is not a Go main package (found '$PACKAGE_NAME')."
+log "Installing the Supertext server"
+install -d -o "$APP_USER" -g "$APP_GROUP" "$APP_DIR" "$APP_DIR/build"
 BUILD_TMP="$APP_DIR/build/$BINARY_NAME.new.$$"
 trap 'rm -f "${BUILD_TMP:-}"' EXIT
-as_app go build -o "$BUILD_TMP" ./cmd
+get_server "$BUILD_TMP" "$LOCAL_BINARY"
+chown "$APP_USER:$APP_GROUP" "$BUILD_TMP"
 chmod 0755 "$BUILD_TMP"
 mv -f "$BUILD_TMP" "$APP_DIR/build/$BINARY_NAME"
+# remember what is installed: cat build/RELEASE in the application folder
+printf '%s\n' "$RELEASE_TAG" > "$APP_DIR/build/RELEASE"
+chown "$APP_USER:$APP_GROUP" "$APP_DIR/build/RELEASE"
 
 log "Configuring the NetworkManager hotspot profile '$AP_CONNECTION'"
 systemctl enable NetworkManager
@@ -214,18 +196,19 @@ sed \
 install -m 0644 "$SERVICE_TMP" /etc/systemd/system/supertext.service
 systemctl daemon-reload
 systemctl enable supertext.service
-systemctl restart supertext.service
 
-log "Verifying Supertext"
-sleep 3
-if ! systemctl is-active --quiet supertext.service; then
+# the service is Type=notify: restart waits until the server reports that it is
+# ready and fails if it doesn't, so no fixed sleep is needed before checking
+log "Starting and verifying Supertext"
+if ! systemctl restart supertext.service; then
     systemctl --no-pager --full status supertext.service || true
     journalctl -u supertext.service -n 60 --no-pager || true
-    die "Supertext did not remain active after setup."
+    die "Supertext did not start. See the status and log above."
 fi
 systemctl --no-pager --full status supertext.service || true
 if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$APP_PORT/" 2>/dev/null; then
-    warn "Supertext is running but did not answer on port $APP_PORT. Check: journalctl -u supertext.service"
+    journalctl -u supertext.service -n 60 --no-pager || true
+    die "Supertext started but its home page did not load. $RELEASE_TAG may not have the web pages built in yet."
 fi
 
 rm -f "$APP_DIR/build/supertext"
@@ -242,10 +225,10 @@ Provisioning completed.
 Hotspot SSID:           $SSID
 Hotspot interface:      $WIFI_IF
 Hotspot address:        $AP_ADDRESS
-Application checkout:   $APP_DIR
+Application folder:     $APP_DIR
 Application executable: $APP_DIR/build/$BINARY_NAME
+Release:                $RELEASE_TAG
 Application HTTP port:  $APP_PORT
-Go toolchain:           go$GO_VERSION
 Hardware repo:          $HW_DIR
 Systemd service:        supertext.service
 

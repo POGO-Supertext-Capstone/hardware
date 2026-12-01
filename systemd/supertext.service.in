@@ -1,12 +1,24 @@
 [Unit]
 Description=Supertext Opera Server
 After=network.target NetworkManager.service dnsmasq.service
+# never give up restarting: at a venue there may be nobody to do it by hand.
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+# the server reports when it is ready and pings the watchdog while healthy
+Type=notify
+TimeoutStartSec=30
+
+# while running, the server pings systemd every 10 seconds, but only after
+# checking that it can still read the database and load the home page
+# after 30 seconds without a ping, systemd stops it (Go writes a stack trace to the
+# journal) and Restart= starts it again
+WatchdogSec=30
 User=@APP_USER@
 WorkingDirectory=@APP_DIR@
 ExecStart=@APP_DIR@/build/supertext_server
+
+# restart after a crash, an error exit or a missed watchdog ping
 Restart=on-failure
 RestartSec=5
 Environment=SUPERTEXT_DATA_DIR=/etc/supertext

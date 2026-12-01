@@ -29,22 +29,19 @@ if [[ -e "$DONE_MARKER" ]]; then
 fi
 
 # read KEY=value from an env file WITHOUT running it as shell code
-# handles windows (CRLF) line endings and optional surrounding quotes, and doesn't
-# expand $ or backticks in the value
+# comments must be on their own line
+# Windows (CRLF) line endings and spaces at either end
+# are removed, then one pair of matching quotes around the whole value
+# $ and backticks are never expanded
 env_get() {
     local file="$1" key="$2" line value
-    local dq='^"([^"]*)"[[:space:]]*(#.*)?$' sq="^'([^']*)'[[:space:]]*(#.*)?$"
     line="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$file" | tail -n 1 || true)"
     value="${line#*=}"
     value="${value%$'\r'}"
     value="${value#"${value%%[![:space:]]*}"}"
-    if [[ "$value" =~ $dq || "$value" =~ $sq ]]; then
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
         value="${BASH_REMATCH[1]}"
-    elif [[ "$value" == [\"\']* ]]; then
-        die "$key in supertext.env has a quote that is not closed. Leave the quotes off, or use single quotes if the value contains a \" character."
-    else
-        value="${value%%[[:space:]]#*}"
-        value="${value%"${value##*[![:space:]]}"}"
     fi
     printf '%s' "$value"
 }
@@ -65,8 +62,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]] || continue
     case "${BASH_REMATCH[1]}" in
-        
-POGO_AP_PASSWORD|POGO_APP_USER|POGO_SSID|POGO_AP_CONNECTION|POGO_WIFI_IF) ;;
+        POGO_AP_PASSWORD|POGO_APP_USER|POGO_SSID|POGO_AP_CONNECTION|POGO_WIFI_IF) ;;
         *) warn "supertext.env has an unknown setting ${BASH_REMATCH[1]}; it is ignored. Check its spelling." ;;
     esac
 done < "$SECRETS_FILE"

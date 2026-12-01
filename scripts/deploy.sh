@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# deploy the latest origin/main to this Raspberry Pi
-# use as the normal project user (NOT with sudo):   bash scripts/deploy.sh
-# SKIP_TESTS=1 bash scripts/deploy.sh    skips 'go test' (e.g. a last-minute fix)
+# install a Supertext server release on this Raspberry Pi
+# use as the normal project user (NOT with sudo):
+#   bash scripts/deploy.sh                          the latest release on GitHub
+#   POGO_RELEASE_TAG=<tag> bash scripts/deploy.sh   a specific release, e.g. an older one
+#   bash scripts/deploy.sh ~/supertext_server       a server built and copied to the Pi
 #
-# while wlan0 is the Supertext hotspot the Pi has no internet, so use
-# ethernet or a second Wi-Fi adapter for updates
+# while wlan0 is the Supertext hotspot the Pi has no internet, so use ethernet
+# or a Wi-Fi adapter to download a release
+# a server file needs no internet: build it on a laptop (GOOS=linux GOARCH=arm64 go build -o
+# supertext_server ./cmd) and copy it over
+# with a file nothing is downloaded and the hardware repo is used as it is
 #
-# switches to main if needed, fast-forwards it, syncs the dnsmasq and
-# systemd files if they changed, rebuilds build/supertext_server, restarts
-# supertext.service, and rolls back to the previous executable if the new one
-# does not come up
+# with a release, switches the hardware repo to main if needed and fast-forwards it
+# then syncs the dnsmasq and systemd files if they changed, installs the
+# server as build/supertext_server, restarts supertext.service, and rolls back
+# to the previous executable (and service file) if the new one does not come up
 set -Eeuo pipefail
 
 BINARY_NAME="supertext_server"
@@ -26,10 +31,14 @@ die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 HW_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/release.sh"
 APP_USER="$(id -un)"
 APP_HOME="$(getent passwd "$APP_USER" | cut -d: -f6)"
 
-# the application checkout: POGO_APP_DIR if set, otherwise wherever the
+LOCAL_BINARY="${1:-}"
+[[ -z "$LOCAL_BINARY" ]] || check_server_file "$LOCAL_BINARY"
+
+# the application folder: POGO_APP_DIR if set, otherwise wherever the
 # installed service runs, otherwise ~/Supertext
 APP_DIR="${POGO_APP_DIR:-}"
 if [[ -z "$APP_DIR" ]]; then
@@ -38,20 +47,16 @@ fi
 APP_DIR="${APP_DIR:-$APP_HOME/Supertext}"
 
 [[ -d "$HW_DIR/.git" ]] || die "$HW_DIR is not a Git checkout."
-[[ -d "$APP_DIR/.git" ]] || die "The application checkout $APP_DIR was not found. Run scripts/setup_pi.sh first, or set POGO_APP_DIR."
+[[ -d "$APP_DIR" ]] || die "The application folder $APP_DIR was not found. Run scripts/setup_pi.sh first, or set POGO_APP_DIR."
 [[ -f "$HW_DIR/$DNSMASQ_SOURCE" && -f "$HW_DIR/$SERVICE_TEMPLATE" ]] || die "Missing $DNSMASQ_SOURCE or $SERVICE_TEMPLATE in $HW_DIR."
-for tool in go git sudo curl; do
-    command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed. Run scripts/setup_pi.sh first."
+for tool in git sudo curl; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed. Run scripts/setup_pi.sh again, or: sudo apt-get install $tool"
 done
-
-# Go 1.27.4+ is required but debian packages an older Go so fetch the right toolchain
-GO_VERSION="${POGO_GO_VERSION:-1.27.4}"
-export GOTOOLCHAIN="go$GO_VERSION"
-
 
 BUILD_TMP=""
 SERVICE_NEW=""
-cleanup() { rm -f "${BUILD_TMP:-}" "${SERVICE_NEW:-}"; }
+SERVICE_PREV=""
+cleanup() { rm -f "${BUILD_TMP:-}" "${SERVICE_NEW:-}" "${SERVICE_PREV:-}"; }
 trap cleanup EXIT
 
 sync_repo() {
@@ -90,11 +95,11 @@ sync_repo() {
     git -C "$dir" merge --ff-only origin/main
 }
 
-sync_repo "$HW_DIR" "hardware repo"
-sync_repo "$APP_DIR" "application repo"
-for f in go.mod go.sum cmd/main.go; do
-    [[ -f "$APP_DIR/$f" ]] || die "$APP_DIR/$f is missing. The application repo must contain go.mod, go.sum and cmd/main.go."
-done
+if [[ -n "$LOCAL_BINARY" ]]; then
+    log "Installing $LOCAL_BINARY: nothing is downloaded and the hardware repo is used as it is"
+else
+    sync_repo "$HW_DIR" "hardware repo"
+fi
 
 # check the system files now but install them later, after the new executable
 # is in place, so a failure here changes nothing
@@ -122,23 +127,9 @@ if ! cmp -s "$SERVICE_NEW" "$SERVICE_LIVE"; then
     SERVICE_CHANGED=1
 fi
 
-cd "$APP_DIR"
-
-log "Downloading Go modules"
-go mod download
-
-if [[ "${SKIP_TESTS:-0}" == 1 ]]; then
-    warn "SKIP_TESTS=1: not running go test"
-else
-    log "Running tests"
-    TEST_CONFIG="$(mktemp -d)"
-    XDG_CONFIG_HOME="$TEST_CONFIG" go test ./...
-fi
-
-log "Building build/$BINARY_NAME"
-install -d -m 0755 build
+install -d -m 0755 "$APP_DIR/build"
 BUILD_TMP="$APP_DIR/build/$BINARY_NAME.new.$$"
-go build -o "$BUILD_TMP" ./cmd
+get_server "$BUILD_TMP" "$LOCAL_BINARY"
 chmod 0755 "$BUILD_TMP"
 
 LIVE="$APP_DIR/build/$BINARY_NAME"
@@ -155,41 +146,48 @@ if [[ "$DNSMASQ_CHANGED" -eq 1 ]]; then
 fi
 if [[ "$SERVICE_CHANGED" -eq 1 ]]; then
     log "Installing updated $SERVICE_NAME"
+    # keep the current service file so a failed deploy can put it back
+    if [[ -f "$SERVICE_LIVE" ]]; then
+        SERVICE_PREV="$(mktemp)"
+        cp "$SERVICE_LIVE" "$SERVICE_PREV"
+    fi
     sudo install -m 0644 "$SERVICE_NEW" "$SERVICE_LIVE"
     sudo systemctl daemon-reload
     sudo systemctl enable "$SERVICE_NAME"
 fi
 
-wait_until_healthy() {
-    local i
-    for i in 0 1 2 3 4; do
-        sleep $(( 2 ** i ))
-        if systemctl is-active --quiet "$SERVICE_NAME" && \
-           curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$APP_PORT/" 2>/dev/null; then
-            return 0
-        fi
-        printf '    not answering yet (check %d of 5)\n' "$(( i + 1 ))"
-    done
-    return 1
-}
-
+# the service is Type=notify, so "systemctl restart" waits until the new server
+# reports that it is ready (database open, port listening) and fails if it exits
+# first or is not ready within TimeoutStartSec
+# systemd does the waiting, so there is no polling loop here
+# the curl is one end-to-end check that the home page loads
 log "Restarting $SERVICE_NAME"
-RESTART_OK=1
-sudo systemctl restart "$SERVICE_NAME" || RESTART_OK=0
-if [[ "$RESTART_OK" -ne 1 ]] || ! wait_until_healthy; then
-    warn "$SERVICE_NAME is not healthy after the restart."
+if ! sudo systemctl restart "$SERVICE_NAME" || \
+   ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$APP_PORT/"; then
+    warn "$SERVICE_NAME did not start correctly."
     sudo systemctl --no-pager --full status "$SERVICE_NAME" || true
     sudo journalctl -u "$SERVICE_NAME" -n 60 --no-pager || true
+
+    # systemd restarts a server that crashes or stops answering its watchdog,
+    # but it cannot go back to an older version. that part stays here: put back
+    # the previous executable, and the previous service file if this deploy
+    # changed it, so the two always match
     if [[ -f "$PREV" ]]; then
         warn "Rolling back to the previous executable."
         mv -f "$PREV" "$LIVE"
-        sudo systemctl restart "$SERVICE_NAME" || true
     fi
+    if [[ -n "$SERVICE_PREV" ]]; then
+        warn "Rolling back to the previous service file."
+        sudo install -m 0644 "$SERVICE_PREV" "$SERVICE_LIVE"
+        sudo systemctl daemon-reload
+    fi
+    sudo systemctl restart "$SERVICE_NAME" || true
     die "Deployment failed; see the log above."
 fi
 rm -f "$PREV"
 
+printf '%s\n' "$RELEASE_TAG" > "$APP_DIR/build/RELEASE"
+
 log "Deployment successful"
-printf 'Hardware repo:  %s\nApplication:    %s (%s)\nExecutable:     %s\n' \
-    "$(git -C "$HW_DIR" rev-parse --short HEAD)" \
-    "$(git -C "$APP_DIR" rev-parse --short HEAD)" "$APP_DIR" "$LIVE"
+printf 'Hardware repo:  %s\nRelease:        %s\nExecutable:     %s\n' \
+    "$(git -C "$HW_DIR" rev-parse --short HEAD)" "$RELEASE_TAG" "$LIVE"
