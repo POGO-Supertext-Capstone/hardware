@@ -4,7 +4,7 @@
 # manual use:      sudo bash scripts/setup_pi.sh
 # first-boot use:  scripts/first_boot.sh runs this with POGO_APP_USER and POGO_AP_PASSWORD set
 #
-# installs the latest Supertext server release from GitHubm so the Pi does not need Go
+# installs the latest Supertext server release from GitHub so the Pi does not need Go
 # POGO_RELEASE_TAG picks a specific release, and
 # sudo bash scripts/setup_pi.sh ~/supertext_server installs
 # a server built on a laptop instead
@@ -45,8 +45,12 @@ LOCAL_BINARY="${1:-}"
 APP_DIR="${POGO_APP_DIR:-$APP_HOME/Supertext}"
 [[ -f "$HW_DIR/$DNSMASQ_SOURCE" ]] || die "Missing $DNSMASQ_SOURCE in the hardware repo ($HW_DIR)."
 [[ -f "$HW_DIR/$SERVICE_TEMPLATE" ]] || die "Missing $SERVICE_TEMPLATE in the hardware repo ($HW_DIR)."
-DATA_DIR="$(sed -n 's/^Environment=SUPERTEXT_DATA_DIR=//p' "$HW_DIR/$SERVICE_TEMPLATE")"
-[[ -n "$DATA_DIR" ]] || die "$SERVICE_TEMPLATE has no Environment=SUPERTEXT_DATA_DIR= line."
+
+# server keeps its database in $XDG_CONFIG_HOME/Supertext
+# service sets XDG_CONFIG_HOME to /etc, where the service user can't create that folder itself
+CONFIG_HOME="$(sed -n 's/^Environment=XDG_CONFIG_HOME=//p' "$HW_DIR/$SERVICE_TEMPLATE")"
+[[ -n "$CONFIG_HOME" ]] || die "$SERVICE_TEMPLATE has no Environment=XDG_CONFIG_HOME= line."
+DATA_DIR="$CONFIG_HOME/Supertext"
 
 [[ -r /etc/os-release ]] || die "Cannot identify the operating system."
 . /etc/os-release
@@ -62,7 +66,7 @@ validate_password() {
 }
 
 # hotspot password comes from first_boot.sh or a prompt
-# it is never stored in the Git repository 
+# it is never stored in the Git repository
 # if the hotspot profile already exists, no password is needed and the existing one is kept
 AP_PASSWORD="${POGO_AP_PASSWORD:-}"
 HAVE_AP_PROFILE=0

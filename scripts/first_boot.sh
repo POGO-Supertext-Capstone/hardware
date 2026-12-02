@@ -14,7 +14,7 @@ HW_REPO_URL="https://github.com/POGO-Supertext-Capstone/hardware.git"
 HW_REPO_BRANCH="main"
 HW_DIR_NAME="Supertext-Hardware"
 SECRETS_ON_BOOT="/boot/firmware/supertext.env"
-SECRETS_FILE="/etc/supertext/provisioning.env"
+SECRETS_FILE="/etc/Supertext/provisioning.env"
 DONE_MARKER="/var/lib/supertext/first-boot-complete"
 
 log() { printf '\n==> %s\n' "$*"; }
@@ -51,7 +51,7 @@ env_get() {
 # keep a root-only copy until provisioning succeeds,
 # and remove the world-readable one from the FAT partition
 if [[ -f "$SECRETS_ON_BOOT" ]]; then
-    install -d -m 0700 /etc/supertext
+    install -d -m 0700 /etc/Supertext
     install -o root -g root -m 0600 "$SECRETS_ON_BOOT" "$SECRETS_FILE"
     rm -f "$SECRETS_ON_BOOT"
 fi

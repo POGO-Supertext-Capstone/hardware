@@ -34,8 +34,8 @@ get_server() {
         return
     fi
 
-    # .../releases/latest redirects to .../releases/tag/<latest tag> reading
-    # the tag first means build/RELEASE records which build this is
+    # .../releases/latest redirects to .../releases/tag/<latest tag> 
+    # reading the tag first means build/RELEASE records which build this is
     # and the download below gets that exact build
     RELEASE_TAG="${POGO_RELEASE_TAG:-}"
     if [[ -z "$RELEASE_TAG" ]]; then

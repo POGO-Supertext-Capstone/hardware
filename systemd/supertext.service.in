@@ -19,9 +19,10 @@ WorkingDirectory=@APP_DIR@
 ExecStart=@APP_DIR@/build/supertext_server
 
 # restart after a crash, an error exit or a missed watchdog ping
+# the server keeps its database in $XDG_CONFIG_HOME/Supertext: /etc/Supertext/database.db
 Restart=on-failure
 RestartSec=5
-Environment=SUPERTEXT_DATA_DIR=/etc/supertext
+Environment=XDG_CONFIG_HOME=/etc
 
 [Install]
 WantedBy=multi-user.target
